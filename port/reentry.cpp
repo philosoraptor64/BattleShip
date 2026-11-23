@@ -167,6 +167,8 @@ extern "C" void port_reentry_stats(unsigned long *footprint_kb, unsigned int *th
 #include <new>
 
 #include "i64/n64_bigblock.h"
+#define N64_PREMAIN_KEEP KEEP
+#include "i64/n64_premain.h"  // pre-main blocks in a zone of their own: never reused, safe to write back
 
 namespace {
 struct PreMainBlock {
@@ -195,7 +197,8 @@ bool IsPreMain(void *p) {
 }
 
 void *Allocate(size_t n) {
-    void *p = n64_big_alloc(n);  // big blocks go back to the system when freed (n64_bigblock.h)
+    void *p = sPreMainSealed ? nullptr : n64_premain_alloc(n ? n : 1, 16);
+    if (p == nullptr) p = n64_big_alloc(n);  // big blocks go back to the system when freed (n64_bigblock.h)
     if (p == nullptr) p = std::malloc(n ? n : 1);
     if (p == nullptr) {
         throw std::bad_alloc();
@@ -251,7 +254,11 @@ static void SealPreMainBlocks(void) {
         bytes += sPreMain[i].size;
     }
     sPreMainSealed = true;
-    std::fprintf(stderr, "SSB64 reentry: kept %d C++ blocks (%zu KB) made before main\n", sPreMainCount, bytes / 1024);
+    n64_premain_seal();
+    int own = 0;
+    for (int i = 0; i < sPreMainCount; i++) own += n64_premain_owns(sPreMain[i].ptr) ? 1 : 0;
+    std::fprintf(stderr, "SSB64 reentry: kept %d C++ blocks (%zu KB) made before main, %d in the pre-main zone\n",
+                 sPreMainCount, bytes / 1024, own);
 }
 
 // A block can still be freed behind our back: code in another library (libc++'s own compiled functions) frees
@@ -261,7 +268,8 @@ static void SealPreMainBlocks(void) {
 static void RestorePreMainBlocks(void) {
     int dropped = 0;
     for (int i = 0; i < sPreMainCount; i++) {
-        if (sPreMain[i].mallocSize != 0 && malloc_size(sPreMain[i].ptr) != sPreMain[i].mallocSize) {
+        if (!n64_premain_owns(sPreMain[i].ptr) && sPreMain[i].mallocSize != 0 &&
+            malloc_size(sPreMain[i].ptr) != sPreMain[i].mallocSize) {
             sPreMain[i] = sPreMain[--sPreMainCount];
             i--;
             dropped++;
