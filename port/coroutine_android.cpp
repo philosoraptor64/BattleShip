@@ -381,6 +381,20 @@ int port_coroutine_resync_windows(void **bases, size_t window, int max, void **r
     return n;
 }
 
+/* Resync: what belongs to one coroutine alone (one that keeps this machine's own state, the audio thread): its
+ * pool record and the top `window` bytes of its stack. Returns 0 if it isn't a pool coroutine. */
+int port_coroutine_resync_own(void *coroutine, size_t window, void **record, size_t *record_size, void **stack) {
+    const PortCoroutine *co = static_cast<const PortCoroutine *>(coroutine);
+    if (co < sCoroutinePool || co >= sCoroutinePool + PORT_COROUTINE_POOL_SLOTS || !co->in_use ||
+        window > co->stack_total) {
+        return 0;
+    }
+    *record = (void *)co;
+    *record_size = sizeof(*co);
+    *stack = (char *)co->stack_mem + co->stack_total - window;
+    return 1;
+}
+
 void port_coroutine_snapshot_restore(const uint8_t *src, size_t size) {
     size_t at = 0;
     while (at + sizeof(CoroStackRecord) <= size) {

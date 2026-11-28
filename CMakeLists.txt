@@ -918,6 +918,17 @@ if (APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang")
         TARGET_DIRECTORY ssb64_game
         PROPERTIES COMPILE_DEFINITIONS SSB64_SNAPSHOT_EXCLUDE=1
     )
+    # The audio system's globals go to their own snapshot sections (see snapshot_section.h).
+    file(GLOB SSB64_ACMD_TRACE_C "debug_tools/acmd_trace/*.c")
+    set_property(SOURCE
+        decomp/src/sys/audio.c
+        ${SSB64_NAUDIO_PORT}
+        port/audio/mixer.c
+        port/audio/audio_dma.c
+        ${SSB64_ACMD_TRACE_C}
+        TARGET_DIRECTORY ssb64_game
+        APPEND PROPERTY COMPILE_DEFINITIONS SSB64_SNAPSHOT_AUDIO=1
+    )
 endif()
 
 # Clang 16+ promoted several historically-warning diagnostics to errors by

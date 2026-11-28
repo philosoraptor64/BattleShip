@@ -23,7 +23,13 @@
 /* Game code is C. Port C++ files include this header only for the macros
  * and must keep their own state (the snapshots themselves) outside. */
 #if !defined(SSB64_SNAPSHOT_EXCLUDE) && !defined(__cplusplus)
+#if defined(SSB64_SNAPSHOT_AUDIO)
+/* The audio system (sys/audio.c, n_audio, the mixer): snapshotted like the rest, but in its own sections, as
+ * each machine's audio runs on its own timing: a netplay resync leaves it alone (port/rollback/rollback.cpp). */
+#pragma clang section bss = "__SSB64SNAP,__abss" data = "__SSB64SNAP,__adata"
+#else
 #pragma clang section bss = "__SSB64SNAP,__bss" data = "__SSB64SNAP,__data"
+#endif
 #endif
 #else
 #define SSB64_SNAPSHOT_SUPPORTED 0

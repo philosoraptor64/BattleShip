@@ -10,6 +10,7 @@
  * run the frame, hash the state, restore, re-run the frame as a
  * resimulation (no new input sampling, network, audio output or drawing),
  * hash again and compare. */
+#include "bridge/audio_bridge.h"
 #include "rollback.h"
 
 #include "port_log.h"
@@ -72,6 +73,9 @@ unsigned int port_rollback_scene_loads(void);
 int syNetPeerSessionCheckActive(void);
 int syNetPeerCheckRollbackEnabled(void);
 void syNetPeerRecordTickHash(void);
+int syNetInputResyncKeep(void **bases, unsigned long *sizes, int max);
+void *port_service_thread_coroutine(int id);
+int port_coroutine_resync_own(void *coroutine, size_t window, void **record, size_t *record_size, void **stack);
 int syNetInputTakeRollbackTick(unsigned int *out_tick);
 extern void *gPortSceneHeap;
 extern const size_t gPortSceneHeapSize;
@@ -100,6 +104,8 @@ struct Section {
 struct GameSnapshot {
     std::vector<uint8_t> data;
     std::vector<uint8_t> bss;
+    std::vector<uint8_t> adata; // the audio system's globals
+    std::vector<uint8_t> abss;
     std::vector<uint8_t> arena;
     std::vector<uint8_t> audio; // allocated part of the audio heap
     std::vector<uint8_t> stacks;
@@ -109,6 +115,8 @@ struct GameSnapshot {
 
 Section sData;
 Section sBss;
+Section sAData;   // the audio system's globals (snapshot_section.h): rolled back, but each machine's own in a resync
+Section sABss;
 bool sSectionsFound;
 
 bool FindSections() {
@@ -119,9 +127,14 @@ bool FindSections() {
         sData.size = size;
         sBss.base = getsectiondata(PortThisImage(), SSB64_SNAPSHOT_SEGMENT, "__bss", &size);
         sBss.size = size;
+        sAData.base = getsectiondata(PortThisImage(), SSB64_SNAPSHOT_SEGMENT, "__adata", &size);
+        sAData.size = sAData.base ? size : 0;
+        sABss.base = getsectiondata(PortThisImage(), SSB64_SNAPSHOT_SEGMENT, "__abss", &size);
+        sABss.size = sABss.base ? size : 0;
         sSectionsFound = (sData.base != nullptr && sBss.base != nullptr);
         if (sSectionsFound) {
-            port_log("SSB64 Rollback: snapshot sections data=%zuKB bss=%zuKB\n", sData.size / 1024, sBss.size / 1024);
+            port_log("SSB64 Rollback: snapshot sections data=%zuKB bss=%zuKB audio data=%zuKB bss=%zuKB\n",
+                     sData.size / 1024, sBss.size / 1024, sAData.size / 1024, sABss.size / 1024);
         }
     }
 #endif
@@ -141,6 +154,8 @@ void CopyInto(std::vector<uint8_t> &dst, const uint8_t *src, size_t size) {
 void Save(GameSnapshot &snap) {
     CopyInto(snap.data, sData.base, sData.size);
     CopyInto(snap.bss, sBss.base, sBss.size);
+    CopyInto(snap.adata, sAData.base, sAData.size);
+    CopyInto(snap.abss, sABss.base, sABss.size);
 
     const auto *start = static_cast<const uint8_t *>(gSYTaskmanGeneralHeap.start);
     const auto *ptr = static_cast<const uint8_t *>(gSYTaskmanGeneralHeap.ptr);
@@ -158,6 +173,12 @@ void Restore(const GameSnapshot &snap) {
 
     std::memcpy(sData.base, snap.data.data(), sData.size);
     std::memcpy(sBss.base, snap.bss.data(), sBss.size);
+    if (sAData.size != 0) {
+        std::memcpy(sAData.base, snap.adata.data(), sAData.size);
+    }
+    if (sABss.size != 0) {
+        std::memcpy(sABss.base, snap.abss.data(), sABss.size);
+    }
 
     // The heap is a bump allocator over a zeroed arena: put back what was
     // allocated then, and re-zero what has been allocated since so later
@@ -490,9 +511,11 @@ void RbRollback(uint32_t from, uint32_t tick, void (*resimulate_frame)(void)) {
 }
 
 /* Resync after a desync (n64net_resync_*): the snapshot's parts in a form another device can load (n64net_reloc.h).
- * Globals, the scene heap, the audio heap, the reloc token table and the top of every coroutine stack (24 slots,
- * 192 KB each; a deeper live stack refuses the save). Regions: this image, i64's arena, the scene heap and the stack
- * region (each its own, so a pointer into them moves with them). */
+ * Globals, the scene heap, the reloc token table and the top of every coroutine stack (24 slots, 192 KB each; a
+ * deeper live stack refuses the save). The audio system stays each machine's own (it runs on each one's timing, and
+ * the host's copy didn't fit the guest's: crashes in the voice handler): its sections, heap and thread. Regions:
+ * this image, i64's arena, the scene heap, the stack region and the audio BLOBs (each its own, so a pointer into
+ * them moves with them). */
 // resync lines also on stderr (port_log is buffered: a crash right after a load lost them)
 #define RSLOG(...) do { port_log(__VA_ARGS__); std::fprintf(stderr, __VA_ARGS__); } while (0)
 constexpr int kResyncStacks = 24;
@@ -522,6 +545,33 @@ int ResyncSpans(n64net_reloc_span *sp) {
     n64net_reloc_add(&sReloc, (const void *)(uintptr_t)0x110000000ull, (size_t)(576ull << 20));   // i64's arena
     n64net_reloc_add(&sReloc, gPortSceneHeap, gPortSceneHeapSize);
     n64net_reloc_add(&sReloc, region, regionSize);
+    {   // the audio BLOBs (sample data the wavetables point into; malloc'd by the resource manager)
+        const void *bases[8];
+        size_t sizes[8];
+        const int nb = portAudioResyncBlobs(bases, sizes, 8);
+        for (int i = 0; i < nb; i++) {
+            n64net_reloc_add(&sReloc, bases[i], sizes[i]);
+        }
+    }
+    {   // the audio thread (its globals and heap are not spans): its coroutine record and stack
+        void *record, *stack;
+        size_t recordSize;
+        if (!port_coroutine_resync_own(port_service_thread_coroutine(4), kResyncStackWindow, &record, &recordSize,
+                                       &stack)) {
+            RSLOG("SSB64 Resync: no audio thread coroutine: no resync now\n");
+            return 0;
+        }
+        n64net_reloc_keep(&sReloc, record, recordSize);
+        n64net_reloc_keep(&sReloc, stack, kResyncStackWindow);
+    }
+    {   // this machine's own input slots (local/remote) and hardware reads
+        void *bases[4];
+        unsigned long sizes[4];
+        const int nk = syNetInputResyncKeep(bases, sizes, 4);
+        for (int i = 0; i < nk; i++) {
+            n64net_reloc_keep(&sReloc, bases[i], sizes[i]);
+        }
+    }
     int n = 0;
     auto span = [&](void *base, size_t used, size_t cap) {
         sp[n].base = base;
@@ -532,7 +582,6 @@ int ResyncSpans(n64net_reloc_span *sp) {
     span(sData.base, sData.size, sData.size);
     span(sBss.base, sBss.size, sBss.size);
     span(gPortSceneHeap, gPortSceneHeapSize, gPortSceneHeapSize);
-    span(gSYAudioHeapBuffer, 0x100000, 0x100000);
     span(slots, slotsBytes, slotsBytes);
     sResyncFreeSpan = (size_t)n;
     span(freeList, freeUsed, freeCap);
@@ -666,7 +715,7 @@ extern "C" size_t port_rollback_resync_size(void) {
     }
     portRelocResyncReserve();   // the token table's fixed room now, not in the middle of a battle
     return sizeof(n64net_reloc_header) + ((sData.size + 7) & ~(size_t)7) + ((sBss.size + 7) & ~(size_t)7) +
-           gPortSceneHeapSize + 0x100000 + portRelocResyncBytes() + kResyncStacks * kResyncStackWindow;
+           gPortSceneHeapSize + portRelocResyncBytes() + kResyncStacks * kResyncStackWindow;
 }
 
 extern "C" void port_rollback_resync_save(void *user, uint8_t *out) {

@@ -70,6 +70,17 @@ static void port_register_service_thread(OSThread *t)
 	}
 }
 
+/* The coroutine of service thread `id` (3 scheduler, 4 audio, ...), or NULL (netplay resync). */
+void *port_service_thread_coroutine(s32 id)
+{
+	for (s32 i = 0; i < sServiceThreadCount; i++) {
+		if (sServiceThreads[i] != NULL && (s32)sServiceThreads[i]->id == id) {
+			return sServiceThreads[i]->port_coroutine;
+		}
+	}
+	return NULL;
+}
+
 static s32 sResumeDebugCount = 0;
 
 /* Called by PortPushFrame to resume all service thread coroutines

@@ -1,6 +1,8 @@
 #ifndef PORT_AUDIO_BRIDGE_H
 #define PORT_AUDIO_BRIDGE_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,6 +28,12 @@ void portAudioLoadAssets(void);
  * IResource::~IResource() call lands on a shut-down spdlog logger.
  */
 void portAudioShutdownAssets(void);
+
+/**
+ * The loaded audio BLOBs (TBL sample data and the rest), for netplay resync: wavetables point straight into
+ * them and they sit at a different address on every device. Fills up to max bases and sizes; returns the count.
+ */
+int portAudioResyncBlobs(const void **bases, size_t *sizes, int max);
 
 #ifdef __cplusplus
 }

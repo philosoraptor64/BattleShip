@@ -265,6 +265,20 @@ static AudioBlob sounds1_ctl, sounds1_tbl, sounds2_ctl, sounds2_tbl;
 static AudioBlob music_sbk;
 static AudioBlob fgm_unk_blob, fgm_tbl_blob, fgm_ucd_blob;
 
+extern "C" int portAudioResyncBlobs(const void** bases, size_t* sizes, int max) {
+    const AudioBlob* all[] = { &sounds1_ctl, &sounds1_tbl, &sounds2_ctl, &sounds2_tbl,
+                               &music_sbk, &fgm_unk_blob, &fgm_tbl_blob, &fgm_ucd_blob };
+    int n = 0;
+    for (const AudioBlob* b : all) {
+        if (b->data != nullptr && b->size != 0 && n < max) {
+            bases[n] = b->data;
+            sizes[n] = b->size;
+            n++;
+        }
+    }
+    return n;
+}
+
 static bool loadBlob(const char* name, AudioBlob& out) {
     auto ctx = Ship::Context::GetInstance();
     if (!ctx) { spdlog::error("audio_bridge: no Ship::Context"); return false; }
