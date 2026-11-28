@@ -19,12 +19,14 @@
 #include "rollback/snapshot_section.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #if SSB64_SNAPSHOT_SUPPORTED
@@ -459,6 +461,11 @@ void RbClearRing() {
     }
     sRbRingCleared = true;
 }
+void RbReplay(uint32_t tick, void (*resimulate_frame)(void), uint64_t f0, uint64_t maxFrames);
+} // namespace
+extern "C" size_t port_rollback_resync_size(void);
+namespace {
+void ResyncCapturePoint(uint32_t tick);
 void RbRollback(uint32_t from, uint32_t tick, void (*resimulate_frame)(void)) {
     const uint32_t depth = tick - from;
     if (sRbRingTick[from % kRing] != from || sRbRingLoads[from % kRing] != port_rollback_scene_loads()) {
@@ -475,19 +482,31 @@ void RbRollback(uint32_t from, uint32_t tick, void (*resimulate_frame)(void)) {
                 rt = UINT32_MAX; // re-taken below
             }
         }
-        gPortRollbackResim = 1;
         // Re-run until the tick is back where it was, not a count of frames: how many frames a tick takes
         // isn't part of the game state (in the menus a frame can wait on a framebuffer the renderer still
         // holds, and read no input), so a replayed frame can take an input the original frame didn't, and a
         // frame count then ends a tick late (seen 2026-11-21: "ended at tick 11, expected 10", then DESYNC).
-        const uint64_t maxFrames = 2 * (sRbFrameNo - sRbRingFrame[from % kRing]) + 8;
-        for (uint64_t f = sRbRingFrame[from % kRing], n = 0; syNetInputGetTick() < tick && n < maxFrames; f++, n++) {
+        RbReplay(tick, resimulate_frame, sRbRingFrame[from % kRing], 2 * (sRbFrameNo - sRbRingFrame[from % kRing]) + 8);
+        (void)frames;
+        sRbUsecs += UsecsSince(t);
+        sRbRollbacks++;
+        sRbMaxDepth = std::max(sRbMaxDepth, depth);
+    }
+}
+
+// Replays frames (no drawing or sound) from the state now until the tick is `tick` again, saving each tick's
+// first frame into the ring (a rollback, or a live resync's replay from the host's state of an earlier tick).
+void RbReplay(uint32_t tick, void (*resimulate_frame)(void), uint64_t f0, uint64_t maxFrames) {
+    {
+        gPortRollbackResim = 1;
+        for (uint64_t f = f0, n = 0; syNetInputGetTick() < tick && n < maxFrames; f++, n++) {
             const uint32_t cur = syNetInputGetTick();
             if (sRbRingTick[cur % kRing] != cur) { // the first frame that starts at this tick
                 Save(sRbRing[cur % kRing]);
                 sRbRingTick[cur % kRing] = cur;
                 sRbRingFrame[cur % kRing] = f;
                 sRbRingLoads[cur % kRing] = port_rollback_scene_loads();
+                ResyncCapturePoint(cur);
             }
             if (RbTraceFrames()) {
                 port_log("SSB64 RbTrace resim frame=%llu tick=%u scene=%u\n", (unsigned long long)f, syNetInputGetTick(),
@@ -499,11 +518,7 @@ void RbRollback(uint32_t from, uint32_t tick, void (*resimulate_frame)(void)) {
             }
             sRbResimFrames++;
         }
-        (void)frames;
         gPortRollbackResim = 0;
-        sRbUsecs += UsecsSince(t);
-        sRbRollbacks++;
-        sRbMaxDepth = std::max(sRbMaxDepth, depth);
         if (syNetInputGetTick() != tick) {
             port_log("SSB64 Rollback: resimulation ended at tick %u, expected %u\n", syNetInputGetTick(), tick);
         }
@@ -592,6 +607,81 @@ int ResyncSpans(n64net_reloc_span *sp) {
     return n;
 }
 
+// Live resync (n64net_resync_set_live; SSB64_NETPLAY_RESYNC_HOLD=1: always hold): nobody stops. The state at the
+// hold tick is copied (the spans' used bytes; the per-device ranges kept as they map into the copy); a worker
+// thread encodes the copy (port_rollback_resync_save); the guest loads the host's state a few ticks later and
+// replays from the hold tick (port_rollback_frame_begin).
+std::vector<uint8_t> sCapBytes;
+std::atomic<bool> sCapPrepBusy{false};   // a thread makes the copy's room (~30 MB: fresh pages cost ~60 ms)
+uint32_t sCapPrepFor = UINT32_MAX;
+n64net_reloc_span sCapSpans[N64NET_RELOC_MAX_SPANS];
+int sCapN = 0;
+bool sCapValid = false;
+n64net_reloc sRelocEnc;
+
+void ResyncCapture(void *) {
+    const auto t0 = std::chrono::steady_clock::now();
+    n64net_reloc_span sp[N64NET_RELOC_MAX_SPANS];
+    sCapValid = false;
+    const int n = ResyncSpans(sp);
+    if (n == 0) {
+        return;   // (a stack too deep: the state saved is refused)
+    }
+    size_t total = 0;
+    for (int i = 0; i < n; i++) total += (sp[i].used + 7) & ~(size_t)7;
+    while (sCapPrepBusy.load()) std::this_thread::yield();   // (normally long done: it starts ~40 ticks before)
+    sCapBytes.resize(total);
+    size_t at = 0;
+    for (int i = 0; i < n; i++) {
+        if (sp[i].used) std::memcpy(sCapBytes.data() + at, sp[i].base, sp[i].used);
+        sCapSpans[i] = { sCapBytes.data() + at, sp[i].used, sp[i].cap };
+        at += (sp[i].used + 7) & ~(size_t)7;
+    }
+    // the regions and per-device ranges as now; the ranges inside a span moved into the copy (vm: the worker's)
+    sRelocEnc = sReloc;
+    sRelocEnc.vm = nullptr;
+    sRelocEnc.num_vm = sRelocEnc.cap_vm = 0;
+    for (int k = 0; k < sRelocEnc.num_keep; k++) {
+        n64net_reloc_range &r = sRelocEnc.keep[k];
+        for (int i = 0; i < n; i++) {
+            const uint64_t lo = (uint64_t)(uintptr_t)sp[i].base, hi = lo + sp[i].used;
+            if (r.lo >= lo && r.hi <= hi) {
+                const uint64_t c = (uint64_t)(uintptr_t)sCapSpans[i].base;
+                r.hi = c + (r.hi - lo);
+                r.lo = c + (r.lo - lo);
+                break;
+            }
+        }
+    }
+    sCapN = n;
+    sCapValid = true;
+    RSLOG("SSB64 Resync: state captured (%zu KB), %.2f ms\n", total >> 10, UsecsSince(t0) / 1000.0);
+}
+
+void ResyncCapturePoint(uint32_t tick) {
+    if (auto *net = static_cast<n64net_input *>(syNetPeerResyncNet())) n64net_resync_capture_point(net, tick);
+}
+
+// a live resync started (its hold tick ahead): make the copy's room on another thread now
+void ResyncPrepare(n64net_input *net) {
+    uint32_t hold = 0;
+    if (n64net_resync_status(net, &hold, nullptr) != 1 || hold == sCapPrepFor) return;
+    if (sCapPrepBusy.load()) return;
+    sCapPrepFor = hold;
+    const size_t want = port_rollback_resync_size();
+    sCapPrepBusy = true;
+    std::thread([want] {
+        if (sCapBytes.size() < want) sCapBytes.resize(want);   // (zero-filled: every page touched)
+        sCapPrepBusy = false;
+    }).detach();
+}
+
+bool ResyncLive() {
+    static int on = -1;
+    if (on < 0) on = std::getenv("SSB64_NETPLAY_RESYNC_HOLD") == nullptr;
+    return on != 0;
+}
+
 // Frame boundary, online: every machine holds at the host's tick while the host's state comes over. A rollback
 // that comes in meanwhile is replayed first. Returns true if the host's state was loaded.
 bool ResyncHold(uint32_t tick, void (*resimulate_frame)(void)) {
@@ -639,12 +729,15 @@ extern "C" int port_rollback_frame_begin(void (*resimulate_frame)(void)) {
         return 0;
     }
     const uint32_t tick = syNetInputGetTick();
+    auto *rnet = static_cast<n64net_input *>(syNetPeerResyncNet());
     if (tick < 1 || !port_rollback_game_safe()) {
+        if (rnet) n64net_resync_set_live(rnet, nullptr);   // (no rollback here: a resync holds)
         if (!sRbRingCleared) {
             RbClearRing();
         }
         return 0;
     }
+    if (rnet) n64net_resync_set_live(rnet, ResyncLive() ? ResyncCapture : nullptr);
     if (port_rollback_scene_loads() != sRbSceneLoads) {
         // a scene loaded (on confirmed inputs only): nothing before it can be rewound (the per-state load count
         // below refuses those). Wiping the whole ring here also dropped states saved after the load, when it
@@ -665,6 +758,16 @@ extern "C" int port_rollback_frame_begin(void (*resimulate_frame)(void)) {
         RbRollback(from, tick, resimulate_frame);
     }
     syNetPeerResyncTestHooks(tick);
+    uint32_t rfrom;
+    if (rnet && ResyncLive()) ResyncPrepare(rnet);
+    if (rnet && n64net_resync_take(rnet, tick, &rfrom)) {   // live: the host's state of tick rfrom, loaded
+        syNetPeerResyncLoaded();
+        RbClearRing();   /* the old states are from another timeline; the replay saves new ones */
+        const auto t = std::chrono::steady_clock::now();
+        if (rfrom < tick) RbReplay(tick, resimulate_frame, sRbFrameNo - (tick - rfrom), 2 * (uint64_t)(tick - rfrom) + 8);
+        RSLOG("SSB64 Resync: the host's state of tick %u taken at tick %u, %u ticks replayed in %.1f ms\n", rfrom, tick,
+              tick - rfrom, UsecsSince(t) / 1000.0);
+    }
     if (ResyncHold(tick, resimulate_frame)) {
         RbClearRing();   /* the host's state: the old states are from another timeline */
     }
@@ -674,6 +777,7 @@ extern "C" int port_rollback_frame_begin(void (*resimulate_frame)(void)) {
         sRbRingTick[tick % kRing] = tick;
         sRbRingFrame[tick % kRing] = sRbFrameNo;
         sRbRingLoads[tick % kRing] = port_rollback_scene_loads();
+        ResyncCapturePoint(tick);
     }
     sRbSaveUsecs += UsecsSince(saveStart);
     if (RbTraceFrames()) {
@@ -722,6 +826,16 @@ extern "C" void port_rollback_resync_save(void *user, uint8_t *out) {
     (void)user;
     n64net_reloc_span sp[N64NET_RELOC_MAX_SPANS];
     n64net_reloc_stats st;
+    if (sCapValid) {   // live: encode the capture (n64net's worker thread; the game goes on)
+        const auto t0 = std::chrono::steady_clock::now();
+        sCapValid = false;
+        n64net_reloc_scan(&sRelocEnc);
+        n64net_reloc_save(&sRelocEnc, sCapSpans, sCapN, out, &st);
+        RSLOG("SSB64 Resync: state (captured): %d spans, %llu words in regions, %llu elsewhere, %llu split, %.1f ms "
+              "(worker thread)\n", sCapN, (unsigned long long)st.region_ptrs, (unsigned long long)st.foreign,
+              (unsigned long long)st.split, UsecsSince(t0) / 1000.0);
+        return;
+    }
     const int n = ResyncSpans(sp);
     if (n == 0) {   // (a stack too deep): a state the others refuse
         std::memset(out, 0, sizeof(n64net_reloc_header));
@@ -753,8 +867,19 @@ extern "C" void port_rollback_resync_load(void *user, const uint8_t *in) {
         portRelocResyncAfterLoad(0);   // (nothing loaded: an empty free list would be wrong, but so is the match)
         return;
     }
-    n64net_reloc_scan(&sReloc);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (sRelocEnc.num_vm > 0 && sRelocEnc.vm) {   // live: the map the worker thread just scanned (~10 ms here)
+        free(sReloc.vm);
+        sReloc.vm = sRelocEnc.vm;
+        sReloc.num_vm = sRelocEnc.num_vm;
+        sReloc.cap_vm = sRelocEnc.cap_vm;
+        sRelocEnc.vm = nullptr;
+        sRelocEnc.num_vm = sRelocEnc.cap_vm = 0;
+    } else {
+        n64net_reloc_scan(&sReloc);
+    }
     sResyncLoaded = n64net_reloc_load(&sReloc, sp, n, in, used, &st) != 0;
+    RSLOG("SSB64 Resync: load took %.1f ms\n", UsecsSince(t0) / 1000.0);
     RSLOG("SSB64 Resync: load %s: %llu words kept, %llu translated, %llu own pointers, %llu matched, %llu "
              "guessed\n", sResyncLoaded ? "done" : "REFUSED", (unsigned long long)st.same,
              (unsigned long long)st.translated, (unsigned long long)st.own_pointer, (unsigned long long)st.matched,
