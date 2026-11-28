@@ -76,6 +76,13 @@ void portRelocInvalidateRange(const void *base, size_t size);
  */
 void portRelocJournalSetEnabled(int enabled);
 size_t portRelocJournalMark(void);
+/* resync (rollback.cpp): the table's spans (fixed room on every device), and the steps around a load */
+int portRelocResyncSpans(void **slots, size_t *slots_bytes, void **free_list, size_t *free_used, size_t *free_cap,
+                         void **next_index, size_t *next_size);
+size_t portRelocResyncBytes(void);
+void portRelocResyncReserve(void);
+void portRelocResyncBeforeLoad(void);
+void portRelocResyncAfterLoad(size_t free_used);
 void portRelocJournalUndoTo(size_t mark);
 void portRelocJournalForgetBefore(size_t mark);
 

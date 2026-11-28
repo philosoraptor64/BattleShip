@@ -357,6 +357,30 @@ size_t port_coroutine_snapshot_save(uint8_t *dst, size_t capacity) {
     return used;
 }
 
+/* Resync (rollback.cpp): the stack region, and the top `window` bytes of slots 0..max-1 (the part a suspended
+ * coroutine uses; *deepest = the most any live one uses now). Returns the number of slots, 0 if no region yet. */
+int port_coroutine_resync_windows(void **bases, size_t window, int max, void **region, size_t *region_size,
+                                  size_t *deepest) {
+    int n = 0;
+    *deepest = 0;
+    if (sCoroutineStackRegion == nullptr || window > sCoroutineStackStride) {
+        return 0;
+    }
+    *region = sCoroutineStackRegion;
+    *region_size = sCoroutineStackStride * PORT_COROUTINE_POOL_SLOTS;
+    for (int i = 0; i < PORT_COROUTINE_POOL_SLOTS; i++) {
+        const PortCoroutine &co = sCoroutinePool[i];
+        if (co.in_use) {
+            const size_t used = (size_t)((char *)co.stack_mem + co.stack_total - (char *)co.ctx.sp);
+            if (used > *deepest) *deepest = used;
+        }
+    }
+    for (; n < max && n < PORT_COROUTINE_POOL_SLOTS; n++) {
+        bases[n] = sCoroutineStackRegion + (size_t)(n + 1) * sCoroutineStackStride - window;
+    }
+    return n;
+}
+
 void port_coroutine_snapshot_restore(const uint8_t *src, size_t size) {
     size_t at = 0;
     while (at + sizeof(CoroStackRecord) <= size) {

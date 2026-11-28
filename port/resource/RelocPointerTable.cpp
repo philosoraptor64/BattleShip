@@ -366,6 +366,65 @@ void portRelocJournalForgetBefore(size_t mark)
     sJournalBase += drop;
 }
 
+/* Resync (rollback.cpp): the table goes over whole, as data with pointers translated. The room is fixed on
+ * every device (kResyncSlots entries, kResyncFree free-list entries) so the spans are the same everywhere. */
+static constexpr uint32_t kResyncSlots = 512 * 1024;   /* 8 MB */
+static constexpr size_t kResyncFree = 64 * 1024;
+
+int portRelocResyncSpans(void **slots, size_t *slots_bytes, void **free_list, size_t *free_used, size_t *free_cap,
+                         void **next_index, size_t *next_size)
+{
+    ensureCapacity();
+    if (sSlots == nullptr || sCapacity > kResyncSlots || sFreeIndices.size() > kResyncFree) {
+        return 0;
+    }
+    if (sCapacity < kResyncSlots) {   /* grow once to the fixed room (zero pages until used) */
+        Slot *grown = (Slot *)SlotsGrow(sSlots, (size_t)sCapacity * sizeof(Slot), (size_t)kResyncSlots * sizeof(Slot));
+        if (grown == nullptr) {
+            return 0;
+        }
+        sSlots = grown;
+        memset(sSlots + sCapacity, 0, (kResyncSlots - sCapacity) * sizeof(Slot));
+        sCapacity = kResyncSlots;
+    }
+    sFreeIndices.reserve(kResyncFree);
+    *slots = sSlots;
+    *slots_bytes = (size_t)kResyncSlots * sizeof(Slot);
+    *free_list = sFreeIndices.data();
+    *free_used = sFreeIndices.size() * sizeof(uint32_t);
+    *free_cap = kResyncFree * sizeof(uint32_t);
+    *next_index = &sNextIndex;
+    *next_size = sizeof(sNextIndex);
+    return 1;
+}
+
+void portRelocResyncReserve(void)
+{
+    void *a, *b, *c;
+    size_t x, y, z, w;
+    (void)portRelocResyncSpans(&a, &x, &b, &y, &z, &c, &w);   /* grows the table to its fixed room */
+}
+
+/* the spans' rooms (resync state size before the table exists) */
+size_t portRelocResyncBytes(void)
+{
+    return (size_t)kResyncSlots * sizeof(Slot) + kResyncFree * sizeof(uint32_t) + ((sizeof(sNextIndex) + 7) & ~(size_t)7);
+}
+
+/* Before a resync load: the free list's room is all usable (its contents come from the host); after it: its
+ * length is the host's. The undo journal is from the old timeline. */
+void portRelocResyncBeforeLoad(void)
+{
+    sFreeIndices.resize(kResyncFree);
+}
+
+void portRelocResyncAfterLoad(size_t free_used)
+{
+    sFreeIndices.resize(free_used / sizeof(uint32_t));
+    sJournalBase += sJournal.size();
+    sJournal.clear();
+}
+
 } /* extern "C" */
 
 /* Re-entry (the game stopped inside a launcher, to be started again later):
